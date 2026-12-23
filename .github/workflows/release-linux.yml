@@ -2,8 +2,10 @@ name: Build & Release (Linux glibc 2.31)
 
 on:
   push:
-    tags: ["v*"]        # 推送 v0.16.2 这类 tag 时自动构建并发布
-  workflow_dispatch:    # 也可以在 Actions 页面手动触发
+    tags: ["v*"]
+  release:
+    types: [published]   # 网页发布 Release 时触发,产物自动挂回该 Release
+  workflow_dispatch:
 
 permissions:
   contents: write       # 允许创建/更新 GitHub Release
