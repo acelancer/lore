@@ -48,15 +48,35 @@ jobs:
       - name: 缓存依赖(可选,加速后续构建)
         uses: Swatinem/rust-cache@v2
 
-      - name: 配置使用 clang 编译 C 代码
+      - name: 补丁:替代编译器缺失的 __builtin_thread_pointer (x86-64)
         run: |
-          echo "CC=clang" >> "$GITHUB_ENV"
-          echo "CXX=clang++" >> "$GITHUB_ENV"
-          clang --version
-          # 快速自检:确认这个 clang 支持 __builtin_thread_pointer
-          echo 'void* probe(void){ return __builtin_thread_pointer(); }' > /tmp/probe.c
-          clang -c /tmp/probe.c -o /tmp/probe.o && echo "builtin OK"
-
+          cat > /tmp/thp_shim.txt <<'EOF'
+          #ifndef LORE_THP_SHIM_H
+          #define LORE_THP_SHIM_H
+          /* Old GCC/Clang on x86-64 lack __builtin_thread_pointer.
+             The thread pointer is exactly `movq %fs:0` there. */
+          static __inline__ void* lore_thp_shim(void) {
+          #if defined(__x86_64__)
+              void* tp;
+              __asm__ volatile ("mov %%fs:0, %0" : "=r"(tp));
+              return tp;
+          #elif defined(__aarch64__)
+              void* tp;
+              __asm__ volatile ("mrs %0, tpidr_el0" : "=r"(tp));
+              return tp;
+          #else
+          #  error "lore_thp_shim: unsupported architecture"
+          #endif
+          }
+          #undef __builtin_thread_pointer
+          #define __builtin_thread_pointer() lore_thp_shim()
+          #endif
+          EOF
+          grep -rl --include='*.c' --include='*.h' '__builtin_thread_pointer' . | while IFS= read -r f; do
+            cat /tmp/thp_shim.txt "$f" > /tmp/patched.c
+            mv /tmp/patched.c "$f"
+            echo "patched: $f"
+          done
 
       - name: 编译 lore-server 与 lore CLI
         run: cargo build --release -p lore-server -p lore-client -p lore-capi
