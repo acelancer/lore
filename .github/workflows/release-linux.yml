@@ -1,0 +1,86 @@
+name: Build & Release (Linux glibc 2.31)
+
+on:
+  push:
+    tags: ["v*"]        # 推送 v0.16.2 这类 tag 时自动构建并发布
+  workflow_dispatch:    # 也可以在 Actions 页面手动触发
+
+permissions:
+  contents: write       # 允许创建/更新 GitHub Release
+
+jobs:
+  linux-x86_64:
+    name: linux-x86_64 (glibc 2.31)
+    runs-on: ubuntu-latest
+    container:
+      # 关键:容器内 glibc = 2.31,链接出的二进制不会要求更高版本
+      image: ubuntu:20.04
+      env:
+        DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: 安装系统依赖
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git \
+            pkg-config libssl-dev cmake zip unzip
+
+      - name: 安装 protoc
+        # ubuntu:20.04 自带的 protobuf-compiler 太旧,直接装官方预编译版
+        run: |
+          curl -fsSL -o /tmp/protoc.zip \
+            https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-x86_64.zip
+          unzip -oq /tmp/protoc.zip -d /usr/local
+          protoc --version
+
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust
+        # 若仓库里有 rust-toolchain.toml,rustup 会自动遵循
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: 缓存依赖(可选,加速后续构建)
+        uses: Swatinem/rust-cache@v2
+
+      - name: 编译 lore-server 与 lore CLI
+        run: cargo build --release -p lore-server -p lore-client -p lore-capi
+
+      - name: 校验 glibc 符号版本(应 <= 2.31)
+        run: |
+          for b in target/release/loreserver target/release/lore target/release/liblore.so; do
+            echo "==== $b ===="
+            highest=$(objdump -T "$b" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n1)
+            echo "highest required: $highest"
+            if ! printf '%s\nGLIBC_2.31\n' "$highest" | sort -C -V; then
+              echo "::error::$b 要求的 glibc 高于 2.31"
+              exit 1
+            fi
+          done
+
+      - name: 打包 (bin + lib + include)
+        run: |
+          TRIPLE=x86_64-unknown-linux-gnu
+          NAME=lore-${TRIPLE}
+          mkdir -p "dist/${NAME}/bin" "dist/${NAME}/lib" "dist/${NAME}/include"
+          cp target/release/lore target/release/loreserver "dist/${NAME}/bin/"
+          cp target/release/liblore.so target/release/liblore.a "dist/${NAME}/lib/"
+          cp lore-capi/lore.h "dist/${NAME}/include/"
+          (cd dist && tar czf "../${NAME}.tar.gz" "${NAME}")
+          
+      - name: 发布到 GitHub Release(tag 触发时)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: lore-x86_64-unknown-linux-gnu.tar.gz
+          generate_release_notes: true
+
+      - name: 上传构建产物(手动触发时)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lore-linux-x86_64-glibc231
+          path: lore-x86_64-unknown-linux-gnu.tar.gz
