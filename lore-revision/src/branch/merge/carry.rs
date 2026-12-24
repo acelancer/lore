@@ -27,8 +27,8 @@ use crate::change;
 use crate::change::NodeChange;
 use crate::event;
 use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize;
 use crate::immutable;
@@ -1431,7 +1431,7 @@ async fn carry_into_repository(
             signature,
             row.branch,
             link::LinkMountSource::SamePath,
-            realize,
+            realize.with_token(token),
         )
         .await
         .forward_with::<MergeError, _>(|| format!("pinning the link at {}", holder.shown(path)))?;
