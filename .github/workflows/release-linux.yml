@@ -1,8 +1,6 @@
 name: Build & Release (Linux glibc 2.31)
 
 on:
-  push:
-    tags: ["v*"]
   release:
     types: [published]   # 网页发布 Release 时触发,产物自动挂回该 Release
   workflow_dispatch:
