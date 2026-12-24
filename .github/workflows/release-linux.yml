@@ -78,8 +78,28 @@ jobs:
             echo "patched: $f"
           done
 
-      - name: 编译 lore-server 与 lore CLI
+      - name: 编译 (fat LTO, opt-level 3, 无调试信息)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat          # 全量 LTO
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1" # 与 fat LTO 配合,更小更快(可选)
+          CARGO_PROFILE_RELEASE_DEBUG: "0"         # 不生成 DWARF
         run: cargo build --release -p lore-server -p lore-client -p lore-capi
+
+      - name: 剥离调试符号(压缩体积)
+        run: |
+          echo "==== strip 前 ===="
+          ls -lh target/release/lore target/release/loreserver \
+                 target/release/liblore.so target/release/liblore.a
+          # 可执行文件与动态库:去掉全部调试符号
+          # (.dynsym 动态符号表会保留,不影响运行和我们的 glibc 校验)
+          strip --strip-all target/release/lore target/release/loreserver \
+                            target/release/liblore.so
+          # 静态库:只去调试信息,保留符号表(否则链接时没法用)
+          strip --strip-debug target/release/liblore.a
+          echo "==== strip 后 ===="
+          ls -lh target/release/lore target/release/loreserver \
+                 target/release/liblore.so target/release/liblore.a
 
       - name: 校验 glibc 符号版本(应 <= 2.31)
         run: |
