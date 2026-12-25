@@ -106,6 +106,8 @@ pub use node::relocate::MovesPermit;
 pub use node::relocate::NameChange;
 pub use node::relocate::ReattachCheck;
 pub use node::relocate::Reattached;
+#[cfg(feature = "test-util")]
+pub use node::renumber::RenumberTo;
 pub use node::rewrite::Content;
 pub use node::rewrite::LevelMark;
 pub use node::rewrite::Rewrite;
@@ -113,7 +115,7 @@ use serde::Serialize;
 pub use stream::ChangeSender;
 pub use stream::ChangeStream;
 use stream::ChunkedChanges;
-use stream::Deletes;
+pub(crate) use stream::Deletes;
 pub(crate) use stream::emit;
 use tokio::join;
 use tokio::sync::Semaphore;
@@ -146,8 +148,8 @@ use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
-use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::realize::stage_destination_ancestors;
 use crate::fs::realize::stage_realized_change;
@@ -2980,12 +2982,12 @@ impl State {
     /// until then, onto the tree's unused chain right behind its head, under the unused permit,
     /// so no retire or push moves the head meanwhile, and none is written over.
     ///
-    /// The head never moves for it: grabs take only the head's slots, so a block behind the head
-    /// never fills, and a full head never ends up behind another block, where no grab retires it
-    /// and the slot it later frees would thread it a second time, a cycle. A grab filling the
-    /// head meanwhile is the usual case: the next grab retires it onto the blocks threaded
-    /// behind it. Where the chain is empty the blocks threaded make it, its head set under the
-    /// permit, which a grab finding no head waits for.
+    /// The head never moves for it: no block but the head gives up its last free slot, so a block
+    /// behind the head never fills, and a full head never ends up behind another block, where no
+    /// grab retires it and the slot it later frees would thread it a second time, a cycle. A grab
+    /// filling the head meanwhile is the usual case: the next grab retires it onto the blocks
+    /// threaded behind it. Where the chain is empty the blocks threaded make it, its head set
+    /// under the permit, which a grab finding no head waits for.
     ///
     /// Not threaded: the head, full when it freed its slot (it would follow itself), and a marked
     /// block full again, its slot taken back while it was the head before a grab retired it. A
@@ -7760,7 +7762,7 @@ impl State {
 /// Wraps [`rebase_staged_state_in`] with the instance anchor I/O.
 pub async fn rebase_staged_anchor(
     repository: Arc<RepositoryContext>,
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     new_current_signature: Hash,
     force: bool,
     realized: bool,
@@ -7852,7 +7854,7 @@ pub async fn rebase_staged_state(
 /// recorded on the way are stored. A dirty path the working tree then agrees with is dropped:
 /// its marker was left by a change the sync or switch overwrote.
 pub(crate) async fn rebase_staged_state_in(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     old_staged_signature: Hash,
     new_current_signature: Hash,
@@ -9542,6 +9544,13 @@ pub async fn whole_move(change: &NodeChange) -> Result<Option<NodeChange>, State
     }))
 }
 
+/// The move of a file from where `delete` takes it, a walk's delete of it or a change putting
+/// another file in its place, to where `add` puts it, a walk's add of it or a change putting it in
+/// place of another file: the two halves of one file's move, which its file ID ties.
+pub(crate) fn paired_move(delete: &NodeChange, add: &NodeChange) -> NodeChange {
+    moved(delete.from.clone(), add.to.clone())
+}
+
 /// Path resolution stops at a link into `linked` that the link read policy of `repository` denies,
 /// as at a path that names nothing.
 fn ensure_link_readable(
@@ -10780,7 +10789,7 @@ fn walk_filter_mode(filter_mode: FilterMode, intent: FilesystemDiffIntent) -> Fi
 /// walks over one tree uses `diff_filesystem_queuing` instead.
 #[allow(clippy::too_many_arguments)]
 pub fn diff_filesystem<'a>(
-    operation: &'a Arc<InstanceReadOperation>,
+    operation: &'a Arc<InstanceReadOperationImpl>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     path: Option<RelativePath>,
@@ -10806,7 +10815,7 @@ pub fn diff_filesystem<'a>(
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn diff_filesystem_queuing(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     path: Option<RelativePath>,
@@ -11116,7 +11125,7 @@ pub(crate) async fn clear_propagation(
 /// [`diff_filesystem`] is the entry for a caller holding a path rather than roots.
 #[allow(clippy::too_many_arguments)]
 pub async fn diff_filesystem_subtree(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     from: NodeMapping,
     current: NodeMapping,
     filesystem_path: RelativePath,
@@ -11146,7 +11155,7 @@ pub async fn diff_filesystem_subtree(
 
 #[allow(clippy::too_many_arguments)]
 fn diff_filesystem_with_mounts(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     from: NodeMapping,
     current: NodeMapping,
     filesystem_path: RelativePath,
@@ -11221,7 +11230,7 @@ impl LinkMountWork {
 /// than following it out of the tree.
 #[lore_macro::test_pub]
 pub(crate) async fn link_mount_work(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     linked: Option<(NodeID, crate::link::LinkedState)>,
     mount: &RelativePath,
     names_all: bool,
@@ -11289,7 +11298,10 @@ pub(crate) async fn link_mount_work(
 
 /// Whether the working tree holds anything at `path` but an empty directory: an incoming
 /// revision writing there could overwrite it.
-pub(crate) async fn holds_anything(operation: &InstanceReadOperation, path: &RelativePath) -> bool {
+pub(crate) async fn holds_anything(
+    operation: &InstanceReadOperationImpl,
+    path: &RelativePath,
+) -> bool {
     match operation.read_directory(path).await {
         Ok(mut listing) => listing.next_with_untracked().await.is_some(),
         Err(_) => !matches!(operation.file_info(path).await, Ok(info) if !info.exists()),
@@ -11300,7 +11312,7 @@ pub(crate) async fn holds_anything(operation: &InstanceReadOperation, path: &Rel
 /// removing what `path` holds would follow out of the tree. Read from the listing of the parent,
 /// which names a link as what it is.
 pub(crate) async fn holds_untracked_kind(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     path: &RelativePath,
 ) -> bool {
     let Ok(mut listing) = operation.read_directory(&path.parent_path()).await else {
@@ -11327,7 +11339,7 @@ pub(crate) async fn holds_untracked_kind(
 /// than changed but must not name less.
 #[allow(clippy::too_many_arguments)]
 pub async fn diff_filesystem_listed(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     paths: Vec<RelativePath>,
@@ -11549,7 +11561,7 @@ pub(crate) async fn both_hold_directory(
 
 /// Hands one diff to `operation`, which answers with the walk behind a stream.
 fn diff_with(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     context: FilesystemDiffContext,
 ) -> ChangeStream<FilesystemDiffStats> {
     operation.changes_from_filesystem_to_state(context)
@@ -11971,13 +11983,13 @@ pub enum NodeComparison {
 /// Reads no recorded modification time: a recorded time speaks for the current revision's node,
 /// and this answers about any node. `file_mtime` is the modification time the caller read for the
 /// file, 0 where it read none, which a provider serving a matching file from the store records for
-/// it ([`InstanceOperation::file_holds_content`]). Reads the operation's clock floor
-/// ([`InstanceReadOperation::clock_floor`]) before reading the file, so a time recorded from what
+/// it ([`InstanceReadOperation::file_holds_content`]). Reads the operation's clock floor
+/// ([`InstanceReadOperationImpl::clock_floor`]) before reading the file, so a time recorded from what
 /// the read establishes is compared against a clock read before it.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 ///
-/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
+/// [`InstanceReadOperationImpl::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::clock_floor
 #[allow(clippy::manual_async_fn)]
 pub fn file_matches_node<'a>(
     repository: Arc<RepositoryContext>,
@@ -11985,7 +11997,7 @@ pub fn file_matches_node<'a>(
     file_size: u64,
     file_mtime: u64,
     file_path: &'a impl WalkPath,
-    operation: &'a InstanceReadOperation,
+    operation: &'a InstanceReadOperationImpl,
     established: &'a lore_storage::ContentHashes,
 ) -> impl Future<Output = Result<NodeComparison, StateError>> + 'a {
     async move {
@@ -12084,13 +12096,13 @@ impl FileModification {
 /// content answers the rest. A recorded time speaks for the node the current revision holds
 /// and no other, so a caller asking about a different node sets `force_check_hash`, or else
 /// knows that no time can have been recorded for the path. A provider that holds its state
-/// ([`InstanceReadOperation::holds_state`]) is compared by content alone, which it answers from
+/// ([`InstanceReadOperationImpl::holds_state`]) is compared by content alone, which it answers from
 /// addresses where it can: its recorded times are the times its mount reports.
 ///
 /// Records nothing. Whether an observed match is worth recording depends on which node was
 /// asked about, which only the caller knows.
 ///
-/// [`InstanceReadOperation::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_state
+/// [`InstanceReadOperationImpl::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::holds_state
 #[allow(clippy::too_many_arguments)]
 pub async fn file_modification(
     repository: Arc<RepositoryContext>,
@@ -12099,7 +12111,7 @@ pub async fn file_modification(
     file_size: u64,
     file_path: &impl WalkPath,
     force_check_hash: bool,
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     established: &lore_storage::ContentHashes,
 ) -> Result<FileModification, StateError> {
     // Assume files are identical if size and timestamp match
@@ -12157,12 +12169,12 @@ pub(crate) async fn recorded_time_matches(
 /// answer for any other node nor be written from a match against one. Recording here is what
 /// spares the next scan the hash check this one just paid for. A time not older than the
 /// filesystem clock the operation read before reading the file is not recorded: a write after
-/// the read may share it ([`InstanceReadOperation::clock_floor`]). Nothing is recorded through a
+/// the read may share it ([`InstanceReadOperationImpl::clock_floor`]). Nothing is recorded through a
 /// provider that holds its state, which keeps the times its own diffs compare by.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 ///
-/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
+/// [`InstanceReadOperationImpl::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::clock_floor
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 pub fn file_modified_against_node<'a>(
     repository: Arc<RepositoryContext>,
@@ -12171,7 +12183,7 @@ pub fn file_modified_against_node<'a>(
     file_size: u64,
     file_path: &'a impl WalkPath,
     node_is_current: bool,
-    operation: &'a InstanceReadOperation,
+    operation: &'a InstanceReadOperationImpl,
     established: &'a lore_storage::ContentHashes,
 ) -> impl Future<Output = Result<FileModification, StateError>> + 'a {
     async move {

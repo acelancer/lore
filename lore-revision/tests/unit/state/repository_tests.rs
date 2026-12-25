@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to repository write-token discipline.
 
+#[cfg(debug_assertions)]
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use bytes::Bytes;
+#[cfg(debug_assertions)]
 use futures::FutureExt;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
@@ -2927,7 +2929,7 @@ mod is_file_modified_chunking_compat {
     /// An operation on the repository, which is what every caller compares a file through.
     async fn working_operation(
         repository: &Arc<RepositoryContext>,
-    ) -> Arc<lore_revision::fs::filesystem_provider::InstanceOperationImpl> {
+    ) -> Arc<lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl> {
         repository
             .file_system()
             .begin_operation()
