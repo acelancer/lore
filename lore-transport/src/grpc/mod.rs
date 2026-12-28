@@ -37,9 +37,9 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
+use futures::future::BoxFuture;
 use http::header::AUTHORIZATION;
 use lore_base::cancellation::unless_cancelled;
 use lore_base::error::AddressNotFound;
@@ -883,8 +883,8 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
     Ok(channel)
 }
 
-/// The channel [`connect_channel`] opens over `endpoint`, or `Elapsed` once
-/// [`CONNECT_ATTEMPT_TIMEOUT`] has passed. The timer is made at the first poll, on the runtime that
+/// The channel [`connect_channel`] opens over `endpoint`, or `Elapsed` once the bound
+/// [`connect_attempt_timeout`] gives has passed. The timer is made at the first poll, on the runtime that
 /// polls it, and `endpoint` is held only until then.
 fn connect_channel_within_limit(
     endpoint: tonic::transport::Endpoint,
@@ -895,9 +895,21 @@ fn connect_channel_within_limit(
     >,
 > + Send
 + 'static {
+    let bound = connect_attempt_timeout(&endpoint);
     futures::FutureExt::flatten(futures::future::lazy(move |_| {
-        tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, connect_channel(endpoint))
+        tokio::time::timeout(bound, connect_channel(endpoint))
     }))
+}
+
+/// How long a connect attempt to `endpoint` may take: [`CONNECT_ATTEMPT_TIMEOUT`], or the bound a
+/// test set for its port.
+fn connect_attempt_timeout(endpoint: &Endpoint) -> Duration {
+    #[cfg(feature = "test-util")]
+    if let Some(bound) = test_util::connect_attempt_timeout(endpoint.uri().port_u16()) {
+        return bound;
+    }
+    let _ = endpoint;
+    CONNECT_ATTEMPT_TIMEOUT
 }
 
 /// Connects `endpoint` through the socket the process names, or over the network where it names
@@ -1285,6 +1297,25 @@ pub async fn revision(
     revision_client(connection, auth_endpoint, identity, repository, credentials).await
 }
 
+/// [`revision`]'s future, boxed.
+pub(crate) fn revision_boxed<'a>(
+    connection: Weak<Connection>,
+    remote_url: &'a str,
+    auth_endpoint: &'a AuthEndpoint,
+    identity: &'a str,
+    repository: RepositoryId,
+    credentials: &'a Arc<SuppliedCredentials>,
+) -> BoxFuture<'a, Result<Arc<dyn Revision>, ProtocolError>> {
+    Box::pin(revision(
+        connection,
+        remote_url,
+        auth_endpoint,
+        identity,
+        repository,
+        credentials,
+    ))
+}
+
 pub async fn repository(
     connection: Weak<Connection>,
     remote_url: &str,
@@ -1326,6 +1357,14 @@ pub async fn environment(
 ) -> Result<Arc<dyn Environment>, ProtocolError> {
     let connection = connect(connection, remote_url, true).await?;
     environment_client(connection)
+}
+
+/// [`environment`]'s future, boxed.
+pub(crate) fn environment_boxed(
+    connection: Weak<Connection>,
+    remote_url: &str,
+) -> BoxFuture<'_, Result<Arc<dyn Environment>, ProtocolError>> {
+    Box::pin(environment(connection, remote_url))
 }
 
 struct RequestScopedCounter {
@@ -1379,7 +1418,7 @@ impl GRPCAdmin {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Admin for GRPCAdmin {
     async fn obliterate(&self, address: Address) -> Result<(), ProtocolError> {
         with_reconnect(
@@ -1536,7 +1575,7 @@ impl GRPCStorage {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Storage for GRPCStorage {
     async fn session_start(
         &self,
@@ -1749,7 +1788,7 @@ impl GRPCRevision {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Revision for GRPCRevision {
     async fn branch_create(
         &self,
@@ -1972,7 +2011,7 @@ impl GRPCRepository {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Repository for GRPCRepository {
     #[allow(clippy::too_many_arguments)]
     async fn create(
@@ -2249,7 +2288,7 @@ impl GRPCLock {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Lock for GRPCLock {
     async fn lock(
         &self,
@@ -2320,7 +2359,7 @@ impl GRPCEnvironment {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Environment for GRPCEnvironment {
     async fn get(&self) -> Result<EnvironmentConfig, ProtocolError> {
         with_reconnect(
@@ -2329,5 +2368,67 @@ impl Environment for GRPCEnvironment {
             |reconnect_id| self.reconnect(reconnect_id),
         )
         .await
+    }
+}
+
+/// A test point of the connect: the bound on a connect attempt, for each port a test set one.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    /// The bounds tests set, each a port in the high 32 bits and milliseconds in the low, or 0
+    /// where a slot holds none.
+    static BOUNDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    /// How many slots of [`BOUNDS`] hold a bound.
+    static SET: AtomicUsize = AtomicUsize::new(0);
+
+    /// The bound a test set on the connect attempts to a port, which it clears when dropped.
+    #[must_use = "the bound is cleared when dropped"]
+    pub struct ConnectAttemptTimeout {
+        slot: usize,
+    }
+
+    impl Drop for ConnectAttemptTimeout {
+        fn drop(&mut self) {
+            BOUNDS[self.slot].store(0, Ordering::Release);
+            SET.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Bounds each connect attempt to `port` by `bound`, at least a millisecond and at most
+    /// `u32::MAX` milliseconds, in place of [`super::CONNECT_ATTEMPT_TIMEOUT`], until the returned
+    /// guard is dropped. Panics where every slot holds a bound.
+    pub fn set_connect_attempt_timeout(port: u16, bound: Duration) -> ConnectAttemptTimeout {
+        let millis = u64::try_from(bound.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, u64::from(u32::MAX));
+        let packed = (u64::from(port) << 32) | millis;
+        let slot = BOUNDS
+            .iter()
+            .position(|slot| {
+                slot.compare_exchange(0, packed, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            })
+            .expect("a free slot for a connect attempt bound");
+        SET.fetch_add(1, Ordering::Release);
+        ConnectAttemptTimeout { slot }
+    }
+
+    /// The bound a test set on the connect attempts to `port`; `None` at once where no test set
+    /// one.
+    pub(crate) fn connect_attempt_timeout(port: Option<u16>) -> Option<Duration> {
+        if SET.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let port = u64::from(port?);
+        BOUNDS.iter().find_map(|slot| {
+            let packed = slot.load(Ordering::Acquire);
+            (packed != 0 && packed >> 32 == port)
+                .then(|| Duration::from_millis(packed & u64::from(u32::MAX)))
+        })
     }
 }

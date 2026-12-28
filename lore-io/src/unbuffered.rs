@@ -87,6 +87,16 @@ pub(crate) fn write_file_cached<T>(
     durable: bool,
     written: impl Fn(&std::fs::File, u64) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
+    let file = write_whole(path, data)?;
+    if durable {
+        file.sync_data()?;
+    }
+    written(&file, data.len() as u64)
+}
+
+/// Creates or truncates `path` and writes `data` to it through the file cache, answering the open
+/// file.
+fn write_whole(path: &Path, data: &[u8]) -> std::io::Result<std::fs::File> {
     use std::io::Write;
 
     let mut file = crate::file::OpenOptions::new()
@@ -97,10 +107,21 @@ pub(crate) fn write_file_cached<T>(
         .to_std_blocking()
         .open(path)?;
     file.write_all(data)?;
-    if durable {
-        file.sync_data()?;
-    }
-    written(&file, data.len() as u64)
+    Ok(file)
+}
+
+/// Writes `data` as the whole contents of `path` through the file cache, flushes it with
+/// [`crate::psync::sync_ordered`], and answers its metadata read on the open handle:
+/// [`crate::IoDriver::write_file_bytes_before_rename`] on macOS.
+#[cfg(target_os = "macos")]
+#[lore_macro::test_pub]
+pub(crate) fn write_file_before_rename(
+    path: &Path,
+    data: &[u8],
+) -> std::io::Result<std::fs::Metadata> {
+    let file = write_whole(path, data)?;
+    crate::psync::sync_ordered(&file)?;
+    queried(&file, data.len() as u64)
 }
 
 /// Writes `data` as the whole contents of `path` through the file cache, and answers its metadata
@@ -280,6 +301,8 @@ pub mod test_util {
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     /// The step of an unbuffered write a test refuses.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +314,9 @@ pub mod test_util {
     }
 
     static REFUSED: Mutex<Vec<(PathBuf, Refusal)>> = Mutex::new(Vec::new());
+    /// Whether [`refuse_unbuffered`] has refused anything, so that a process that refuses nothing
+    /// takes no lock.
+    static ANY_REFUSED: AtomicBool = AtomicBool::new(false);
 
     /// Refuses `refusal` for every file at or below `path` from now on, in this process, with
     /// `ERROR_INVALID_PARAMETER` on Windows.
@@ -299,16 +325,25 @@ pub mod test_util {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((path.to_path_buf(), refusal));
+        ANY_REFUSED.store(true, Ordering::Relaxed);
     }
 
-    /// Whether `refusal` of `path` is refused.
+    /// Whether `refusal` of `path` is refused; `false` at once where nothing is.
     #[cfg(target_family = "windows")]
     fn refuses(path: &Path, refusal: Refusal) -> bool {
+        ANY_REFUSED.load(Ordering::Relaxed)
+            && REFUSED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(refused, step)| *step == refusal && path.starts_with(refused))
+    }
+
+    /// Holds the list of refusals until the guard it returns is dropped.
+    pub fn hold_refusals() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Refusal)>> {
         REFUSED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|(refused, step)| *step == refusal && path.starts_with(refused))
     }
 
     /// The error a volume that refuses an unbuffered call answers: `ERROR_INVALID_PARAMETER`.

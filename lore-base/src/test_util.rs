@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 //! Temporary directories and files for the tests, [`file_identity`], which tells a file written in
 //! place from one replaced, [`CLOSED_PORT`], a loopback port that refuses connections, and
-//! [`allocations`], the process's allocation count where an interposer counts them, and
-//! [`own_process`], which runs a test in a process of its own.
+//! [`allocations`], the process's allocation count where an interposer counts them,
+//! [`own_process`], which runs a test in a process of its own, and [`child`], which waits for child
+//! processes up to a bound.
 //!
 //! [`TempDir`], and [`TempFile`] for a single file, are the only way a test asks
 //! for scratch space on disk. Names carry a random suffix, so a test is isolated
@@ -15,9 +16,21 @@
 //! removing a directory on the last line of a test body gives up the second: a
 //! failing assertion panics before reaching that line.
 //!
-//! `LORE_KEEP_TEST_DATA=1` keeps them instead of removing them. The prefix is
-//! all there is to go on when picking one out afterwards, so make it name the
-//! test where several in a module would otherwise share one.
+//! Two environment variables change how the tests use the disk. Each is read
+//! once per process, and any value but an empty one sets it:
+//!
+//! - `LORE_KEEP_TEST_DATA` ([`keep_test_data`]) keeps the directories instead of
+//!   removing them. The prefix is all there is to go on when picking one out
+//!   afterwards, so make it name the test where several in a module would
+//!   otherwise share one.
+//! - `LORE_TEST_STORES_ON_DISK` ([`stores_on_disk`]) puts the stores of the
+//!   `lore-revision` test fixtures that keep them in memory on disk, in the
+//!   repository's `.lore` directory, so their tests run on the on-disk store path.
+//!   No CI run sets it: run `LORE_TEST_STORES_ON_DISK=1 cargo unit` by hand.
+//!
+//! A process that asks for scratch space through either arms the checks only tests run
+//! ([`arm_test_checks`], [`test_checks_armed`]), so that they stay off in a process no test runs
+//! in.
 //!
 //! Behind the `test-util` feature, which the crates whose tests need it enable
 //! from their dev-dependencies, so none of this reaches a normal build.
@@ -25,8 +38,27 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+pub mod child;
 pub mod own_process;
+
+/// Whether [`arm_test_checks`] has run in this process.
+static TEST_CHECKS_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Arms, for the rest of the process, the checks only tests run, such as the store lock's count
+/// of the operations a span covers. Making a [`TempDir`] or a [`TempFile`] arms them, and so must
+/// a process a test starts that makes neither. No shipped binary calls it.
+pub fn arm_test_checks() {
+    TEST_CHECKS_ARMED.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`arm_test_checks`] has run in this process. One relaxed load.
+#[inline]
+pub fn test_checks_armed() -> bool {
+    TEST_CHECKS_ARMED.load(Ordering::Relaxed)
+}
 
 /// The environment variable that keeps test directories on disk.
 pub const KEEP_TEST_DATA_VAR: &str = "LORE_KEEP_TEST_DATA";
@@ -35,15 +67,31 @@ pub const KEEP_TEST_DATA_VAR: &str = "LORE_KEEP_TEST_DATA";
 ///
 /// Read once. The variable is read from `Drop`, where there is nothing useful to
 /// do about a mid-run change, and a test that set or cleared it partway through
-/// would otherwise have some directories removed and others kept.
+/// would otherwise have some directories removed and others kept. Any value but an
+/// empty one keeps them, `0` included: being generous costs a stale directory, and
+/// being strict costs the evidence someone set the variable to collect.
 pub fn keep_test_data() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    // Unset and empty both mean "clean up"; anything else, including the `0` a
-    // shell script might pass, means keep. Being generous costs a stale
-    // directory; being strict costs the evidence someone set the variable to
-    // collect.
-    *KEEP
-        .get_or_init(|| std::env::var_os(KEEP_TEST_DATA_VAR).is_some_and(|value| !value.is_empty()))
+    *KEEP.get_or_init(|| is_set(KEEP_TEST_DATA_VAR))
+}
+
+/// The environment variable that puts the test fixtures' stores on disk.
+const STORES_ON_DISK_VAR: &str = "LORE_TEST_STORES_ON_DISK";
+
+/// Whether the test fixtures that keep a repository's stores in memory put them on disk instead.
+///
+/// Read once, so every fixture of a run makes the same choice.
+pub fn stores_on_disk() -> bool {
+    static ON_DISK: OnceLock<bool> = OnceLock::new();
+    *ON_DISK.get_or_init(|| is_set(STORES_ON_DISK_VAR))
+}
+
+/// Whether the environment variable `name` holds a value other than an empty one.
+///
+/// Unset and empty both mean unset; anything else, including the `0` a shell script might pass,
+/// means set.
+fn is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 /// The canonical form of `path`, without a Windows verbatim prefix.
@@ -110,6 +158,7 @@ impl TempDir {
     fn created(made: std::io::Result<tempfile::TempDir>) -> Self {
         let inner =
             made.unwrap_or_else(|error| panic!("Failed to create a temp directory: {error}"));
+        arm_test_checks();
         // The guard still removes the directory by its own path; both name the
         // same directory.
         let path = canonical_without_verbatim(inner.path());
@@ -191,6 +240,7 @@ impl TempFile {
             .as_file_mut()
             .write_all(contents)
             .unwrap_or_else(|error| panic!("Failed to write {:?}: {error}", inner.path()));
+        arm_test_checks();
         let path = canonical_without_verbatim(inner.path());
         Self {
             inner: Some(inner),

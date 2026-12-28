@@ -64,30 +64,6 @@ pub fn has_flag(cargo_args: &[OsString], flag: &str) -> bool {
     cargo_args.iter().any(|arg| arg == flag)
 }
 
-/// The forwarded arguments with only the first `--release` or `-r` among cargo's arguments, and
-/// none where they name a `--profile`, so that `cargo unit --release`, whose alias passes
-/// `--release` already, runs as `cargo unit`, and `cargo unit --profile <name>` builds with that
-/// profile, which cargo refuses beside `--release`.
-pub fn without_conflicting_release(forwarded: &[OsString]) -> Vec<OsString> {
-    let (cargo_args, libtest_args) = split_at_separator(forwarded);
-    let mut seen = !option_values(cargo_args, "--profile").is_empty();
-    let mut kept: Vec<OsString> = cargo_args
-        .iter()
-        .filter(|arg| {
-            let release = *arg == "--release" || *arg == "-r";
-            let keep = !(release && seen);
-            seen |= release;
-            keep
-        })
-        .cloned()
-        .collect();
-    if cargo_args.len() < forwarded.len() {
-        kept.push(OsString::from("--"));
-        kept.extend(libtest_args.iter().cloned());
-    }
-    kept
-}
-
 /// Cargo's options that select packages and targets and take a value.
 const CARGO_SELECTING_OPTIONS: &[&str] = &[
     "-p",
@@ -99,7 +75,8 @@ const CARGO_SELECTING_OPTIONS: &[&str] = &[
     "--bench",
 ];
 
-/// Cargo's flags that select packages, targets or what `cargo unit` passes itself.
+/// Cargo's flags that select packages or targets, and `--no-fail-fast`, which the launcher passes
+/// itself.
 const CARGO_SELECTING_FLAGS: &[&str] = &[
     "--workspace",
     "--all",
@@ -110,8 +87,6 @@ const CARGO_SELECTING_FLAGS: &[&str] = &[
     "--benches",
     "--all-targets",
     "--doc",
-    "--release",
-    "-r",
     "--no-fail-fast",
 ];
 
@@ -182,13 +157,32 @@ const LIBTEST_OPTIONS_WITH_VALUE: &[&str] = &[
     "-Z",
 ];
 
-/// Libtest's options that select which tests run.
-const LIBTEST_SELECTING_OPTIONS: &[&str] = &["--skip", "--exact", "--ignored", "--include-ignored"];
+/// Libtest's options that select which tests run, `--bench`, which runs the benchmarks in place
+/// of the tests, and `--fail-fast`, which stops the run at the first failure, before the tests
+/// after it.
+const LIBTEST_SELECTING_OPTIONS: &[&str] = &[
+    "--skip",
+    "--exact",
+    "--ignored",
+    "--include-ignored",
+    "--exclude-should-panic",
+    "--bench",
+    "--fail-fast",
+];
+
+/// Whether a test binary run with `libtest_args` prints its tests' output as they run, with
+/// `--nocapture` or `--no-capture`, or after them, with `--show-output`, where a test's own lines
+/// may read as result lines.
+pub fn shows_test_output(libtest_args: &[OsString]) -> bool {
+    libtest_options(libtest_args)
+        .iter()
+        .any(|arg| arg == "--nocapture" || arg == "--no-capture" || arg == "--show-output")
+}
 
 /// Whether a test binary run with `libtest_args` runs all of its tests that a run without
 /// arguments runs, and only those: no name filter, before libtest's `--` or after it, and none of
-/// `--skip`, `--exact`, `--ignored` and `--include-ignored`. Only such a run's times describe the
-/// binary for the next run.
+/// `--skip`, `--exact`, `--ignored`, `--include-ignored`, `--exclude-should-panic`, `--bench` and
+/// `--fail-fast`. Only such a run's times describe the binary for the next run.
 pub fn runs_every_test(libtest_args: &[OsString]) -> bool {
     let options = libtest_options(libtest_args);
     if options.len() + 1 < libtest_args.len() {

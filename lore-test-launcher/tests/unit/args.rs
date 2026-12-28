@@ -15,11 +15,11 @@ use lore_test_launcher::args::profile_dir_name;
 use lore_test_launcher::args::rerun_options;
 use lore_test_launcher::args::runner_config;
 use lore_test_launcher::args::runs_every_test;
+use lore_test_launcher::args::shows_test_output;
 use lore_test_launcher::args::split_at_separator;
 use lore_test_launcher::args::targets;
 use lore_test_launcher::args::test_threads;
 use lore_test_launcher::args::with_test_threads;
-use lore_test_launcher::args::without_conflicting_release;
 
 fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
@@ -314,42 +314,13 @@ fn only_a_run_without_selecting_options_runs_every_test() {
         &["--exact"],
         &["--ignored"],
         &["--include-ignored"],
+        &["--exclude-should-panic"],
+        &["--bench"],
+        &["-Z", "unstable-options", "--fail-fast"],
         &["--test-threads", "4", "name"],
     ] {
         assert!(!runs_every_test(&os(some)), "{some:?}");
     }
-}
-
-#[test]
-fn a_repeated_release_and_one_beside_a_profile_are_dropped_from_cargo_arguments_only() {
-    assert_eq!(
-        without_conflicting_release(&os(&[
-            "--release",
-            "-p",
-            "x",
-            "--release",
-            "-r",
-            "--",
-            "-r"
-        ])),
-        os(&["--release", "-p", "x", "--", "-r"])
-    );
-    assert_eq!(
-        without_conflicting_release(&os(&["--release", "name"])),
-        os(&["--release", "name"])
-    );
-    assert_eq!(
-        without_conflicting_release(&os(&["--release", "--"])),
-        os(&["--release", "--"])
-    );
-    assert_eq!(
-        without_conflicting_release(&os(&["--release", "--profile", "release-lto", "--", "-r"])),
-        os(&["--profile", "release-lto", "--", "-r"])
-    );
-    assert_eq!(
-        without_conflicting_release(&os(&["-r", "--profile=custom", "--release"])),
-        os(&["--profile=custom"])
-    );
 }
 
 #[test]
@@ -397,6 +368,7 @@ fn rerun_options_drop_the_filter_and_the_selection_and_keep_the_rest() {
             &os(&["--nocapture", "--ignored"]),
         ),
         [
+            "--release",
             "--features",
             "state-stress",
             "--target-dir=/tmp/t",
@@ -406,7 +378,15 @@ fn rerun_options_drop_the_filter_and_the_selection_and_keep_the_rest() {
             "--ignored"
         ]
     );
-    assert!(rerun_options(&os(&["--release", "name"]), &os(&["--exact"])).is_empty());
+    assert_eq!(
+        rerun_options(&os(&["-r", "name"]), &os(&["--exact"])),
+        ["-r"]
+    );
+    assert_eq!(
+        rerun_options(&os(&["--profile", "custom", "name"]), &os(&["--exact"])),
+        ["--profile", "custom"]
+    );
+    assert!(rerun_options(&os(&["-p", "x", "name"]), &os(&["--exact"])).is_empty());
 }
 
 /// Libtest takes every argument after its own `--` for a test name filter, so the launcher's
@@ -440,4 +420,16 @@ fn libtest_options_go_before_its_delimiter_and_what_follows_it_filters() {
         None
     );
     assert!(!passes_through(&[], &os(&["--", "--list"])));
+}
+
+#[test]
+fn nocapture_no_capture_and_show_output_before_libtests_delimiter_show_the_tests_output() {
+    assert!(shows_test_output(&os(&["--nocapture"])));
+    assert!(shows_test_output(&os(&["--no-capture"])));
+    assert!(shows_test_output(&os(&[
+        "--test-threads=4",
+        "--show-output"
+    ])));
+    assert!(!shows_test_output(&os(&["--test-threads=4"])));
+    assert!(!shows_test_output(&os(&["--", "--nocapture"])));
 }

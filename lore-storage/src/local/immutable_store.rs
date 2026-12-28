@@ -57,6 +57,7 @@ use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
+use tokio::task::JoinError;
 use tokio::task::JoinSet;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
@@ -383,6 +384,10 @@ struct GroupSurvey {
     serialize_version: u32,
     /// One entry per group, in group order, always [`GROUP_COUNT`] long.
     levels: Vec<GroupLevels>,
+    /// Whether the `index` directory may be a symbolic link, which a group directory may be
+    /// missing below because the link's target is away, see
+    /// [`crate::local::fan_out::index_may_be_link`].
+    index_linked: bool,
     /// The highest group with anything on disk — a level marker, or bucket files from
     /// before fan-out — or `-1` where no group has either.
     #[cfg(feature = "oodle")]
@@ -1193,6 +1198,8 @@ impl<'a> Drop for SerializeFailureGuard<'a> {
 impl ImmutableStoreBucket {
     #[lore_macro::test_pub]
     async fn deserialize_files(path: PathBuf) -> Result<BucketFile, LocalImmutableStoreError> {
+        #[cfg(feature = "test-util")]
+        crate::test_util::bucket_open_point(&path);
         let (file, metadata, head) = match lore_io::IoDriver::global()
             .open_read_head(
                 &path,
@@ -1431,7 +1438,8 @@ impl ImmutableStoreBucket {
     /// stored, and the file is synced and its directory after. Without, the file records the
     /// sizes of the packfiles a crash could leave shorter than an entry pointing into them, see
     /// [`crate::PackStore::unsettled_sizes`], or, when it cannot, see [`recordable_sizes`], the
-    /// packfiles are synced as with `sync_data`.
+    /// packfiles are synced as with `sync_data`. The group's directory is created where the write
+    /// finds it missing ([`lore_io::OpenOptions::create_parent`]).
     async fn serialize_files(
         bucket: OwnedRwLockReadGuard<ImmutableStoreBucket, ImmutableStoreBucket>,
         group: Arc<ImmutableStoreGroup>,
@@ -1481,18 +1489,11 @@ impl ImmutableStoreBucket {
             contents.finish(header, &[]);
         }
 
-        if let Some(parent_path) = path.parent()
-            && !parent_path.exists()
-        {
-            let _ = lore_io::IoDriver::global()
-                .create_dir_all(parent_path)
-                .await;
-        }
-
         let file_options = lore_io::OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true);
+            .truncate(true)
+            .create_parent(true);
         let completion = crate::local::fan_out::write_share(&group.writes);
         #[cfg(feature = "test-util")]
         let completion = crate::test_util::park_store_write(completion).await;
@@ -1542,7 +1543,7 @@ impl ImmutableStoreBucket {
             lore_io::top_priority(async {
                 let mut file = Self::deserialize_files(path).await?;
                 let cleared = group
-                    .clear_lost_payloads(&mut file, group_index, bucket_index)
+                    .check_packfiles(&mut file, group_index, bucket_index)
                     .await?;
                 Ok::<_, LocalImmutableStoreError>((file, cleared))
             })
@@ -1565,6 +1566,17 @@ impl ImmutableStoreBucket {
         atomic::fence(atomic::Ordering::Release);
 
         Ok(())
+    }
+
+    /// Marks the bucket loaded, once, holding nothing, as [`Self::deserialize`] loads one whose
+    /// file is not found, without looking for the file. A bucket not loaded holds nothing, see
+    /// [`Self::reset_content`].
+    fn deserialize_absent(&mut self) {
+        if self.deserialized {
+            return;
+        }
+        self.deserialized = true;
+        atomic::fence(atomic::Ordering::Release);
     }
 
     /// Claim the bucket's dirty mark and write it, see [`Self::serialize_files`]. A bucket whose
@@ -1657,6 +1669,37 @@ impl ImmutableStoreGroup {
         self.packstore.flush_all(sync_data).await.map_err(|err| {
             LocalImmutableStoreError::internal_with_context(err, "Failed syncing packfiles")
         })
+    }
+
+    /// Clear the locations of the entries of `file` that may point past the end of their packfile,
+    /// see [`Self::clear_lost_payloads`], and return whether one was cleared. Then, where the
+    /// packstore is loaded and holds nothing and an entry pointed into a packfile, resume it as one
+    /// whose packfiles are gone, see [`crate::PackStore::resume_pointed_into`]: a packstore loaded
+    /// before the bucket, or by the clearing, which loads it for a file that records packfile
+    /// sizes. A packstore loaded only after the bucket stays holding nothing until a read, an
+    /// obliterate or a store reaches it.
+    async fn check_packfiles(
+        &self,
+        file: &mut BucketFile,
+        group_index: usize,
+        bucket_index: usize,
+    ) -> Result<bool, LocalImmutableStoreError> {
+        let cleared = self
+            .clear_lost_payloads(file, group_index, bucket_index)
+            .await?;
+        if self.packstore.may_hold_nothing()
+            && (cleared || file.entry.iter().any(|entry| entry.data.pack_file != 0))
+        {
+            Box::pin(self.packstore.resume_pointed_into())
+                .await
+                .map_err(|err| {
+                    LocalImmutableStoreError::internal_with_context(
+                        err,
+                        "Failed to resume the packfiles a bucket points into",
+                    )
+                })?;
+        }
+        Ok(cleared)
     }
 
     /// Clear the payload location of each entry of `file` that may point past the end of its
@@ -1913,6 +1956,54 @@ impl ImmutableStoreGroup {
     }
 }
 
+/// Loads each bucket not yet loaded of each of `groups`, given with its index, in turn. A failure
+/// leaves the other buckets loading, and the first failure is returned. The buckets not loaded of
+/// a group whose packstore found no group directory have no file, see
+/// [`crate::packstore::PackStore::group_directory_absent`], and load as empty without opening one.
+async fn deserialize_groups(
+    groups: Vec<(usize, Arc<ImmutableStoreGroup>)>,
+    path: Arc<PathBuf>,
+    gc_counters: Arc<crate::maintenance::GcCounters>,
+) -> Result<(), LocalImmutableStoreError> {
+    let mut result = Ok(());
+    for (group_index, group) in &groups {
+        let absent = group.packstore.group_directory_absent();
+        let active_buckets = group.bucket_count.load(atomic::Ordering::Relaxed);
+        for bucket_index in 0..active_buckets {
+            let bucket = group.bucket(bucket_index);
+            if bucket.read().await.deserialized {
+                continue;
+            }
+            let mut bucket = bucket.write().await;
+            if absent {
+                bucket.deserialize_absent();
+                continue;
+            }
+            let loaded = bucket
+                .deserialize(
+                    group,
+                    path.as_path(),
+                    *group_index,
+                    bucket_index,
+                    Some(&gc_counters),
+                )
+                .await;
+            result = result.and(loaded);
+        }
+    }
+    result
+}
+
+/// The result of a task of [`deserialize_groups`], with its join error as an internal error.
+fn range_result(
+    joined: Result<Result<(), LocalImmutableStoreError>, JoinError>,
+) -> Result<(), LocalImmutableStoreError> {
+    joined
+        .internal("Task failed")
+        .map_err(LocalImmutableStoreError::from)
+        .flatten()
+}
+
 impl LocalImmutableStore {
     /// Set the automatic-GC caps (from create options) on this store's load-driven GC
     /// counters. Caps of 0 leave the corresponding trigger disabled — which is how
@@ -2145,6 +2236,7 @@ impl LocalImmutableStore {
             *self.info.write().await = info;
         }
         for (group, level) in self.group.iter().zip(survey.levels.iter()) {
+            group.packstore.set_index_linked(survey.index_linked);
             group
                 .invalidate(level.count, level.committed, survey.serialize_version)
                 .await;
@@ -2158,6 +2250,11 @@ impl LocalImmutableStore {
     /// answer and must not disagree about it. It is also the whole of the fallible
     /// part of a refresh, which is what lets that do all its I/O before it touches a
     /// group.
+    ///
+    /// One name-only listing of `index/` says which groups have a directory, and only those are
+    /// read; a group it found is read without a stat, and one removed since reads as having no
+    /// marker and no bucket files, unwritten. Where the listing gives no answer, every group is
+    /// stat'd first.
     ///
     /// Not read-only despite the name: it rolls forward a pending level transition it
     /// finds, which is a rename on disk. That is safe to do while another process
@@ -2181,12 +2278,15 @@ impl LocalImmutableStore {
         // is what paces them. Completions arrive in whatever order the reads finish, so each task
         // carries the group it answers for.
         let mut group_levels = vec![GroupLevel::Unwritten; GROUP_COUNT];
+        let mut index_linked = false;
         if let Some(path) = immutable_path {
             let index_path = path.as_path().join("index");
+            index_linked = crate::local::fan_out::index_may_be_link(&index_path).await;
             // One listing says which groups exist, so only those are read; the rest stay
             // unwritten. Without one, every group is probed.
             let existing =
                 crate::local::fan_out::existing_group_dirs(&index_path, GROUP_COUNT).await;
+            let listed = existing.is_some();
             let mut tasks = JoinSet::new();
             for group_index in 0..GROUP_COUNT {
                 if existing
@@ -2200,17 +2300,19 @@ impl LocalImmutableStore {
                     // A group directory that cannot be read fails the open: taken for one never
                     // written, the group would be laid out at the initial level, where lookups
                     // miss its bucket files, and a write would commit that level over them.
-                    match crate::fs_util::exists(&group_path).await {
-                        Ok(true) => {}
-                        Ok(false) => return (group_index, Ok(GroupLevel::Unwritten)),
-                        Err(err) => {
-                            return (
-                                group_index,
-                                Err(LocalImmutableStoreError::internal_with_context(
-                                    err,
-                                    "Failed to read group directory",
-                                )),
-                            );
+                    if !listed {
+                        match crate::fs_util::exists(&group_path).await {
+                            Ok(true) => {}
+                            Ok(false) => return (group_index, Ok(GroupLevel::Unwritten)),
+                            Err(err) => {
+                                return (
+                                    group_index,
+                                    Err(LocalImmutableStoreError::internal_with_context(
+                                        err,
+                                        "Failed to read group directory",
+                                    )),
+                                );
+                            }
                         }
                     }
                     // Roll forward any pending fan-out commit before reading the marker. After this returns the marker reflects the post-recovery state.
@@ -2322,6 +2424,7 @@ impl LocalImmutableStore {
         Ok(GroupSurvey {
             serialize_version,
             levels,
+            index_linked,
             #[cfg(feature = "oodle")]
             highest_materialized,
         })
@@ -2354,6 +2457,9 @@ impl LocalImmutableStore {
                 packpath,
                 gc_counters,
             ));
+        }
+        for group in &group {
+            group.packstore.set_index_linked(survey.index_linked);
         }
         group
     }
@@ -2833,6 +2939,15 @@ impl LocalImmutableStore {
         Ok(())
     }
 
+    /// Loads every bucket not yet loaded of every group whose packstore resumes, resuming the
+    /// packstores in turn. The groups are split into contiguous ranges, at most as many as the
+    /// runtime this runs on has workers and the syscall pool has threads together, so that the
+    /// loads can keep both busy. Once the last group of a range has been tried, a task loads the
+    /// buckets of the range's resumed groups in turn. A failure leaves the other groups and
+    /// buckets loading. The first failure collected is returned: a resume's as the resume fails,
+    /// and a task's at the first packstore that resumes after the task has returned, or once every
+    /// packstore has been tried. A load that succeeds is not repeated until a reload discards the
+    /// store's contents.
     pub async fn deserialize_all_buckets(&self) -> Result<(), LocalImmutableStoreError> {
         let _permit = self.deserialize_all.acquire().await;
         if self.deserialized_all.load(atomic::Ordering::Relaxed) {
@@ -2841,56 +2956,48 @@ impl LocalImmutableStore {
         let mut final_result = Ok(());
         let mut tasks = JoinSet::new();
         if let Some(path) = self.path.as_ref() {
+            let group_count = self.group.len();
+            let range_count = lore_base::runtime::runtime()
+                .metrics()
+                .num_workers()
+                .saturating_add(lore_io::pool_stats().max_threads)
+                .min(group_count);
+            let mut range = Vec::new();
+            let mut range_index = 0;
             for (group_index, group) in self.group.iter().enumerate() {
+                #[cfg(feature = "test-util")]
+                crate::test_util::pause_point(crate::test_util::PausePoint::Resuming).await;
                 let resumed = group
                     .packstore
                     .resume()
                     .await
                     .forward("Failed to deserialize storage bucket");
-                let resumed_ok = resumed.is_ok();
-                final_result = final_result.and(resumed);
-                if !resumed_ok {
-                    continue;
+                if resumed.is_err() {
+                    final_result = final_result.and(resumed);
+                } else {
+                    while let Some(joined) = tasks.try_join_next() {
+                        final_result = final_result.and(range_result(joined));
+                    }
+                    range.push((group_index, group.clone()));
                 }
-                while let Some(result) = tasks.try_join_next() {
-                    final_result = final_result.and(
-                        result
-                            .internal("Task failed")
-                            .map_err(LocalImmutableStoreError::from)
-                            .flatten(),
-                    );
-                }
-                let active_buckets = group.bucket_count.load(atomic::Ordering::Relaxed);
-                for bucket_index in 0..active_buckets {
-                    let bucket = group.bucket(bucket_index).clone();
-                    if !bucket.read().await.deserialized {
-                        let path = path.clone();
-                        let group = group.clone();
-                        let gc_counters = self.gc_counters.clone();
-                        lore_base::lore_spawn!(tasks, async move {
-                            let mut bucket = bucket.write().await;
-                            bucket
-                                .deserialize(
-                                    &group,
-                                    path.as_path(),
-                                    group_index,
-                                    bucket_index,
-                                    Some(&gc_counters),
-                                )
-                                .await
-                        });
+                if group_index + 1 == (range_index + 1) * group_count / range_count {
+                    range_index += 1;
+                    if !range.is_empty() {
+                        lore_base::lore_spawn!(
+                            tasks,
+                            deserialize_groups(
+                                std::mem::take(&mut range),
+                                path.clone(),
+                                self.gc_counters.clone(),
+                            )
+                        );
                     }
                 }
             }
         }
 
-        while let Some(result) = tasks.join_next().await {
-            final_result = final_result.and(
-                result
-                    .internal("Task failed")
-                    .map_err(LocalImmutableStoreError::from)
-                    .flatten(),
-            );
+        while let Some(joined) = tasks.join_next().await {
+            final_result = final_result.and(range_result(joined));
         }
 
         if final_result.is_ok() {

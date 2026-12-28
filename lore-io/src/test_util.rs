@@ -7,6 +7,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 /// The name of the scratch directory made beside the outermost Lore working tree that holds the
 /// build's temp directory.
@@ -18,6 +20,9 @@ const BASE_PREFIX: &str = "lore-verified-scratch-";
 
 /// The directories [`trust_scratch`] names, each as given and as resolved.
 static TRUSTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Whether [`TRUSTED`] holds a path, read without its lock.
+static ANY_TRUSTED: AtomicBool = AtomicBool::new(false);
 
 /// The directories [`verified_scratch_base`] made, removed once empty as the process exits, in the
 /// order they are listed.
@@ -59,6 +64,15 @@ pub fn verified_scratch_base(fallback: &Path) -> PathBuf {
     );
 }
 
+/// Makes a link at `link` to the directory `target`: a symbolic link on Unix, and on Windows a
+/// junction, which needs no privilege. Panics where it can't, as a test's setup does.
+pub fn link_directory(target: &Path, link: &Path) {
+    #[cfg(target_family = "unix")]
+    std::os::unix::fs::symlink(target, link).expect("make the link");
+    #[cfg(target_family = "windows")]
+    crate::junction::create_junction(target, link).expect("make the junction");
+}
+
 /// Trusts every path at or below `path` from now on, in this process: it reads as local whatever
 /// its file system ([`crate::clone::locality_of`]), and as the user's own, whatever its owner and
 /// access, to the checks that ask [`is_trusted_scratch`]. `path` is taken both as given and as
@@ -71,15 +85,18 @@ pub fn trust_scratch(path: &Path) {
     if let Ok(resolved) = std::fs::canonicalize(path) {
         trusted.push(resolved);
     }
+    ANY_TRUSTED.store(true, Ordering::Release);
 }
 
-/// Whether `path` is at or below a path [`trust_scratch`] names.
+/// Whether `path` is at or below a path [`trust_scratch`] names; `false` at once where it names
+/// none.
 pub fn is_trusted_scratch(path: &Path) -> bool {
-    TRUSTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|trusted| path.starts_with(trusted))
+    ANY_TRUSTED.load(Ordering::Relaxed)
+        && TRUSTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|trusted| path.starts_with(trusted))
 }
 
 /// The directory of this process's own in `candidate`, made with `candidate` where they are

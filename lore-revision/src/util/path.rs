@@ -18,6 +18,14 @@ pub enum PathError {
     InvalidPath,
 }
 
+/// Each directory above `path` and `path` itself, outermost first, with whether it is `path`,
+/// `path` being a path of components separated by `/`.
+pub(crate) fn covering_paths(path: &str) -> impl Iterator<Item = (&str, bool)> {
+    path.match_indices('/')
+        .map(|(end, _)| (&path[..end], false))
+        .chain(std::iter::once((path, true)))
+}
+
 /// Whether `text` opens with a drive designator, a character and a colon, which Windows reads as
 /// a drive, absolute or relative to that drive's current directory.
 pub fn starts_with_drive(text: &str) -> bool {
@@ -1022,6 +1030,32 @@ impl RelativePath {
     /// as [`covers_ignore_case`](Self::covers_ignore_case).
     pub fn overlaps_ignore_case(&self, other: &RelativePath) -> bool {
         overlaps_impl(self.as_lowercase_str(), other.as_lowercase_str())
+    }
+
+    /// Keeps the first of the entries of `entries` whose paths, which `path` reads, are one path
+    /// in any letter case, in their order. Sorts the entries' indices: one allocation for them
+    /// and one for a mark of each entry.
+    pub(crate) fn keep_first_of_each<T>(entries: &mut Vec<T>, path: impl Fn(&T) -> &RelativePath) {
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            path(&entries[a])
+                .as_lowercase_str()
+                .cmp(path(&entries[b]).as_lowercase_str())
+                .then(a.cmp(&b))
+        });
+        let mut kept = vec![true; entries.len()];
+        for pair in order.windows(2) {
+            if path(&entries[pair[0]]).as_lowercase_str()
+                == path(&entries[pair[1]]).as_lowercase_str()
+            {
+                kept[pair[1]] = false;
+            }
+        }
+        let mut index = 0;
+        entries.retain(|_| {
+            index += 1;
+            kept[index - 1]
+        });
     }
 
     /// Reduces a set of paths to the minimal covering set by removing exact

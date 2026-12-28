@@ -2008,6 +2008,66 @@ async fn write_file_segments_atomic_replaces_target() {
     }
 }
 
+/// A whole-file write, in place or atomic, into a directory that is missing fails as `NotFound`
+/// and creates nothing, and with `create_parent` creates the directory and those missing above it
+/// and writes the file.
+#[tokio::test]
+async fn a_whole_file_write_creates_a_missing_directory_where_asked() {
+    for driver in drivers() {
+        for atomic in [false, true] {
+            let dir = TempDir::new("lore-io-write-create-parent-");
+            let path = dir.child("a").join("b").join("data");
+            let write = |options: OpenOptions, segments: Vec<Vec<u8>>| {
+                let path = path.clone();
+                let driver = driver.clone();
+                async move {
+                    if atomic {
+                        driver
+                            .write_file_segments_atomic(
+                                path.with_extension("tmp"),
+                                path,
+                                &options,
+                                segments,
+                                false,
+                                (),
+                            )
+                            .await
+                    } else {
+                        driver
+                            .write_file_segments(path, &options, segments, false, ())
+                            .await
+                    }
+                }
+            };
+            let options = OpenOptions::new().write(true).create(true).truncate(true);
+
+            let refused = write(options.clone(), vec![pattern(64, 81)]).await;
+            assert_eq!(
+                refused.map_err(|err| err.kind()),
+                Err(std::io::ErrorKind::NotFound),
+                "{} atomic {atomic}",
+                driver.backend_name()
+            );
+            assert!(
+                !dir.child("a").exists(),
+                "{} atomic {atomic}",
+                driver.backend_name()
+            );
+
+            let segments: Vec<Vec<u8>> = vec![pattern(16, 82), pattern(2048, 83)];
+            let flat: Vec<u8> = segments.concat();
+            write(options.create_parent(true), segments).await.unwrap();
+            let read = driver.read_file_bytes(path.clone()).await.unwrap();
+            assert_eq!(
+                &read[..],
+                &flat[..],
+                "{} atomic {atomic}",
+                driver.backend_name()
+            );
+        }
+    }
+}
+
 /// A write over an existing longer file writes into that file, rather than replacing it, and leaves
 /// it holding the new contents alone, with and without a sync.
 #[tokio::test]
@@ -2404,5 +2464,102 @@ async fn a_read_handle_permits_replace_by_rename() {
             .await
             .expect("reading through the handle after the replace");
         assert_eq!(read, original, "the reader must keep the bytes it opened");
+    }
+}
+
+/// A name-only listing gives each child's name and what it is, a link not followed, whether its
+/// target is there or not, and leaves out `.` and `..`.
+#[tokio::test]
+async fn read_dir_names_types_each_child() {
+    use lore_io::clone::Kind;
+
+    for driver in drivers() {
+        let dir = TempDir::new("lore-io-readdir-names-");
+        let root = dir.child("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("file"), b"held").unwrap();
+        let expected = vec![
+            ("file".to_owned(), Kind::File),
+            ("sub".to_owned(), Kind::Directory),
+            ("to-gone".to_owned(), Kind::Symlink),
+            ("to-sub".to_owned(), Kind::Symlink),
+        ];
+        std::fs::create_dir_all(dir.child("gone")).unwrap();
+        lore_io::test_util::link_directory(&root.join("sub"), &root.join("to-sub"));
+        lore_io::test_util::link_directory(&dir.child("gone"), &root.join("to-gone"));
+        std::fs::remove_dir(dir.child("gone")).unwrap();
+
+        let mut listing = driver.read_dir_names(&root).await.unwrap();
+        let mut listed = Vec::new();
+        while let Some(name) = listing.next().await {
+            let name = name.unwrap();
+            listed.push((name.file_name.to_string_lossy().to_string(), name.kind));
+        }
+        listed.sort_by(|left, right| left.0.cmp(&right.0));
+
+        assert_eq!(listed, expected, "{}", driver.backend_name());
+    }
+}
+
+/// A name-only listing yields every child of a directory wider than the chunk it reads per
+/// dispatch, each once.
+#[tokio::test]
+async fn read_dir_names_spans_chunks() {
+    for driver in drivers() {
+        for count in [1usize, 255, 256, 257, 600] {
+            let dir = TempDir::new("lore-io-readdir-names-chunks-");
+            let root = dir.child(&format!("wide{count}"));
+            std::fs::create_dir_all(&root).unwrap();
+            for index in 0..count {
+                std::fs::write(root.join(format!("child{index:04}")), b"").unwrap();
+            }
+
+            let mut listing = driver.read_dir_names(&root).await.unwrap();
+            let mut names = Vec::new();
+            while let Some(name) = listing.next().await {
+                names.push(name.unwrap().file_name.to_string_lossy().to_string());
+            }
+            names.sort();
+            let expected: Vec<String> =
+                (0..count).map(|index| format!("child{index:04}")).collect();
+
+            assert_eq!(names, expected, "{count} children");
+        }
+    }
+}
+
+/// A name-only listing of an empty directory ends, of a missing one fails as `NotFound`, and of
+/// a file fails with the OS error `std` reports for it.
+#[tokio::test]
+async fn read_dir_names_ends_and_fails_as_read_dir_does() {
+    for driver in drivers() {
+        let dir = TempDir::new("lore-io-readdir-names-edges-");
+        let empty = dir.child("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let file = dir.child("file");
+        std::fs::write(&file, b"held").unwrap();
+
+        let mut listing = driver.read_dir_names(&empty).await.unwrap();
+        assert!(listing.next().await.is_none(), "an empty listing yielded");
+
+        let missing = driver
+            .read_dir_names(dir.child("absent"))
+            .await
+            .err()
+            .expect("listing a missing directory must fail");
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        let of_file = driver
+            .read_dir_names(&file)
+            .await
+            .err()
+            .expect("listing a file must fail");
+        let expected = std::fs::read_dir(&file).expect_err("listing a file must fail");
+        assert_eq!(
+            expected.raw_os_error(),
+            of_file.raw_os_error(),
+            "{}",
+            driver.backend_name()
+        );
     }
 }

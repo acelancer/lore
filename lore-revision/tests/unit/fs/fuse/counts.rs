@@ -4,7 +4,7 @@
 //! mutable-store loads, on the thread answering, with listings already built and no swap-recorded
 //! times.
 //!
-//! `cargo test -p lore-revision --release --test unit_fuse -- --nocapture fs::fuse::counts::`
+//! `cargo test -p lore-revision --test unit_fuse -- --nocapture fs::fuse::counts::`
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -16,7 +16,6 @@ use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_fuse::codec::dirent::DirentWriter;
 use lore_fuse::filesystem::Filesystem;
-use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::fuse::attr::AttrContext;

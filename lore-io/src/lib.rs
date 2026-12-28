@@ -82,6 +82,8 @@ mod stat;
 pub mod stat;
 #[cfg(feature = "test-util")]
 pub mod test_util;
+#[cfg(feature = "test-util")]
+mod thread_points;
 #[cfg(not(feature = "test-util"))]
 mod unbuffered;
 #[cfg(feature = "test-util")]
@@ -99,6 +101,9 @@ pub use buffer::UNBUFFERED_ALIGNMENT;
 pub use buffer::unbuffered_len;
 pub use buffer::uninit_buffer;
 pub use dir::DirEntry;
+pub use dir::DirListing;
+pub use dir::DirName;
+pub use dir::DirNames;
 pub use dir::DirStream;
 pub use driver::BackendKind;
 pub use driver::IoDriver;
@@ -127,6 +132,7 @@ pub use psync::create_dir_all_private;
 pub use psync::create_dir_in_existing_parent;
 pub use psync::stat_blocking;
 pub use psync::sync_dir;
+pub use psync::sync_ordered;
 pub use stat::Stat;
 pub use stat::StatKind;
 pub use stat::StatPair;

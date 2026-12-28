@@ -233,7 +233,7 @@ pub fn server_main(config: ServerConfig) -> Result<()> {
     let result = runtime_handle.block_on({
         let execution = setup_execution(module_path!(), String::default(), String::default());
         #[allow(clippy::large_futures)]
-        LORE_CONTEXT.scope(execution, async move {
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
             async_main((settings, settings_hash), config).await
         })
     });
@@ -1027,7 +1027,7 @@ impl ConfiguredImmutableStore {
     }
 }
 
-/// `local_free_space` is the reading of the volume a composite store's local tier is on.
+/// `local_free_space` is the free space read at a composite store's local tier's path.
 async fn configure_immutable_store_via_plugin(
     registry: &PluginRegistry,
     settings: &Settings,
@@ -2207,12 +2207,16 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         let runtime_monitor = tokio_metrics::RuntimeMonitor::new(&handle);
         let metrics_bridge =
             OtelTokioRuntimeMetrics::new(&meter, handle, vec![KeyValue::new("runtime", label)]);
-        lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
-            for metrics in runtime_monitor.intervals() {
-                metrics_bridge.record(metrics);
-                tokio::time::sleep(frequency).await;
+        lore_spawn!(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution.clone(),
+            async move {
+                for metrics in runtime_monitor.intervals() {
+                    metrics_bridge.record(metrics);
+                    tokio::time::sleep(frequency).await;
+                }
             }
-        }));
+        ));
     }
 
     register_io_pool_metrics(&lore_telemetry::meter("lore.io.pool"));
@@ -2327,7 +2331,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         configure_mutable_store_via_plugin(&plugin_registry, &settings, immutable_store.clone())
             .await?;
 
-    crate::util::local_store_monitor::start_local_store_monitor(
+    let _local_store_monitor = crate::util::local_store_monitor::start_local_store_monitor(
         monitored_local_store_paths(local_stores),
         published_free_space,
         &settings.server.local_store_monitor,
